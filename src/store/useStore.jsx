@@ -359,7 +359,8 @@ export function StoreProvider({ children }) {
     if (itemsErr) throw itemsErr;
 
     // ── Omnichannel CRM & Loyalty Sync ──
-    const cleanPhone = (customerDetails.phone || '').trim();
+    const rawPhoneDigits = (customerDetails.phone || '').trim().replace(/\D/g, '');
+    const cleanPhone = rawPhoneDigits.length >= 10 ? rawPhoneDigits.slice(-10) : rawPhoneDigits;
     if (cleanPhone) {
       try {
         const isLoyaltyEnabled = Boolean(loyaltySettings?.enable_loyalty);
@@ -370,7 +371,8 @@ export function StoreProvider({ children }) {
         const { data: existingCust } = await supabase
           .from('customers')
           .select('*')
-          .eq('phone', cleanPhone)
+          .or(`phone.eq.${cleanPhone},phone.eq.${rawPhoneDigits}`)
+          .limit(1)
           .maybeSingle();
 
         const vipSpend = Number(loyaltySettings?.vip_min_spend) || 30000;
@@ -404,7 +406,7 @@ export function StoreProvider({ children }) {
                 type: 'redeem_online',
                 order_id: newOrder.id,
                 description: `Redeemed on Online Order #${orderNo}`
-              }]).catch(() => {});
+              }]);
             }
             if (pointsEarned > 0) {
               await supabase.from('loyalty_transactions').insert([{
@@ -413,14 +415,14 @@ export function StoreProvider({ children }) {
                 type: 'earn_online',
                 order_id: newOrder.id,
                 description: `Earned from Online Order #${orderNo}`
-              }]).catch(() => {});
+              }]);
             }
           }
         } else {
           const newTier = finalTotal >= vipSpend ? 'VIP' : finalTotal >= goldSpend ? 'Gold' : finalTotal >= silverSpend ? 'Silver' : 'Bronze';
           const newCustName = customerDetails.name?.trim() || `Customer (${cleanPhone})`;
 
-          const { data: createdCust } = await supabase.from('customers').insert([{
+          const { data: createdCust, error: custInsertErr } = await supabase.from('customers').insert([{
             name: newCustName,
             phone: cleanPhone,
             address: customerDetails.address?.trim() || null,
@@ -430,7 +432,11 @@ export function StoreProvider({ children }) {
             lifetime_points: pointsEarned,
             tier: newTier,
             last_visit_at: new Date().toISOString()
-          }]).select().single().catch(() => ({ data: null }));
+          }]).select().single();
+
+          if (custInsertErr) {
+            console.warn('Online customer insert error:', custInsertErr);
+          }
 
           if (createdCust && isLoyaltyEnabled && pointsEarned > 0) {
             await supabase.from('loyalty_transactions').insert([{
@@ -439,7 +445,7 @@ export function StoreProvider({ children }) {
               type: 'earn_online',
               order_id: newOrder.id,
               description: `First purchase rewards from Online Order #${orderNo}`
-            }]).catch(() => {});
+            }]);
           }
         }
       } catch (crmErr) {

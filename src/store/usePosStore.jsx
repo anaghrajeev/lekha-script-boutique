@@ -558,7 +558,8 @@ export function PosStoreProvider({ children }) {
       // ── Customer CRM & Loyalty Processing ──
       let pointsEarned = 0;
       let pointsBalance = 0;
-      const cleanPhone = (customerInfo.phone || '').trim();
+      const rawPhoneDigits = (customerInfo.phone || '').trim().replace(/\D/g, '');
+      const cleanPhone = rawPhoneDigits.length >= 10 ? rawPhoneDigits.slice(-10) : rawPhoneDigits;
 
       if (cleanPhone) {
         try {
@@ -567,11 +568,12 @@ export function PosStoreProvider({ children }) {
           pointsEarned = isLoyaltyEnabled ? Math.floor(total * rate) : 0;
           const redeemedPoints = isLoyaltyEnabled ? (Number(loyaltyInfo?.points ?? loyaltyInfo?.redeemedPoints) || 0) : 0;
 
-          // Check if customer exists in DB
+          // Check if customer exists in DB (matching 10-digit clean phone or raw digits)
           const { data: existingCust } = await supabase
             .from('customers')
             .select('*')
-            .eq('phone', cleanPhone)
+            .or(`phone.eq.${cleanPhone},phone.eq.${rawPhoneDigits}`)
+            .limit(1)
             .maybeSingle();
 
           const vipSpend = Number(loyaltySettings?.vip_min_spend) || 30000;
@@ -616,7 +618,7 @@ export function PosStoreProvider({ children }) {
                   type: 'redeem_pos',
                   bill_id: data.bill_id,
                   description: `Redeemed at checkout for Bill #${data.bill_no}`
-                }]).catch(() => {});
+                }]);
               }
               if (pointsEarned > 0) {
                 await supabase.from('loyalty_transactions').insert([{
@@ -625,7 +627,7 @@ export function PosStoreProvider({ children }) {
                   type: 'earn_pos',
                   bill_id: data.bill_id,
                   description: `Earned from POS Bill #${data.bill_no}`
-                }]).catch(() => {});
+                }]);
               }
             }
           } else {
@@ -634,7 +636,7 @@ export function PosStoreProvider({ children }) {
             const newTier = total >= vipSpend ? 'VIP' : total >= goldSpend ? 'Gold' : total >= silverSpend ? 'Silver' : 'Bronze';
             const newCustName = customerInfo.name?.trim() || `Customer (${cleanPhone})`;
 
-            const { data: createdCust } = await supabase.from('customers').insert([{
+            const { data: createdCust, error: custInsertErr } = await supabase.from('customers').insert([{
               name: newCustName,
               phone: cleanPhone,
               total_spend: total,
@@ -643,7 +645,11 @@ export function PosStoreProvider({ children }) {
               lifetime_points: pointsEarned,
               tier: newTier,
               last_visit_at: finalDate.toISOString()
-            }]).select().single().catch(() => ({ data: null }));
+            }]).select().single();
+
+            if (custInsertErr) {
+              console.warn('Customer insert error:', custInsertErr);
+            }
 
             if (createdCust) {
               setCustomers(prev => [createdCust, ...prev]);
@@ -654,7 +660,7 @@ export function PosStoreProvider({ children }) {
                   type: 'earn_pos',
                   bill_id: data.bill_id,
                   description: `First purchase rewards from POS Bill #${data.bill_no}`
-                }]).catch(() => {});
+                }]);
               }
             }
           }
@@ -717,13 +723,15 @@ export function PosStoreProvider({ children }) {
         if (data) targetBill = data;
       }
 
-      const cleanPhone = (targetBill?.customer_phone || '').trim();
+      const rawPhoneDigits = (targetBill?.customer_phone || '').trim().replace(/\D/g, '');
+      const cleanPhone = rawPhoneDigits.length >= 10 ? rawPhoneDigits.slice(-10) : rawPhoneDigits;
       if (cleanPhone) {
         try {
           const { data: cust } = await supabase
             .from('customers')
             .select('*')
-            .eq('phone', cleanPhone)
+            .or(`phone.eq.${cleanPhone},phone.eq.${rawPhoneDigits}`)
+            .limit(1)
             .maybeSingle();
 
           if (cust) {
@@ -791,7 +799,7 @@ export function PosStoreProvider({ children }) {
               points: netAdjustment,
               type: 'reverse_bill_delete',
               description: `Points adjustment for deleted Bill #${targetBill.bill_no || ''} (${pointsRedeemedOnBill > 0 ? `+${pointsRedeemedOnBill} pts refunded, ` : ''}-${netPointsToDeduct} net pts deducted)`
-            }]).catch(() => {});
+            }]);
 
             // Update in-memory CRM state immediately
             setCustomers(prev => prev.map(c => c.id === cust.id ? {
@@ -823,14 +831,16 @@ export function PosStoreProvider({ children }) {
 
   // Process Item Return in CRM & Loyalty (Option A)
   const processItemReturnLoyalty = useCallback(async (bill, itemsToReturn) => {
-    const cleanPhone = (bill?.customer_phone || '').trim();
+    const rawPhoneDigits = (bill?.customer_phone || '').trim().replace(/\D/g, '');
+    const cleanPhone = rawPhoneDigits.length >= 10 ? rawPhoneDigits.slice(-10) : rawPhoneDigits;
     if (!cleanPhone) return;
 
     try {
       const { data: cust } = await supabase
         .from('customers')
         .select('*')
-        .eq('phone', cleanPhone)
+        .or(`phone.eq.${cleanPhone},phone.eq.${rawPhoneDigits}`)
+        .limit(1)
         .maybeSingle();
 
       if (!cust) return;
@@ -869,7 +879,7 @@ export function PosStoreProvider({ children }) {
           type: 'reverse_return',
           bill_id: bill.id,
           description: `Deducted ${pointsToDeduct} pts for return of items (₹${totalRefundAmount.toFixed(2)}) on Bill #${bill.bill_no || ''}`
-        }]).catch(() => {});
+        }]);
       }
 
       setCustomers(prev => prev.map(c => c.id === cust.id ? {
