@@ -1,13 +1,466 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import PosLayout from './PosLayout';
 import { usePosStore } from '../../store/usePosStore.jsx';
 import { toast } from 'react-hot-toast';
+
+const normalizePhoneDigits = (raw) => {
+  const digits = String(raw || '').replace(/\D/g, '');
+  return digits.length >= 10 ? digits.slice(-10) : digits;
+};
+
+const stripCsvQuotes = (val) => String(val || '').trim().replace(/^["']|["']$/g, '').trim();
+
+const parseVcfToLines = (text) => {
+  const cards = text.split(/END:VCARD/i);
+  const lines = [];
+  for (const card of cards) {
+    if (!card.trim()) continue;
+    const fnMatch = card.match(/^FN(?:;[^:]*)?:(.+)$/im);
+    const nMatch = card.match(/^N(?:;[^:]*)?:([^;\r\n]*);?([^;\r\n]*)/im);
+    const name = fnMatch
+      ? fnMatch[1].trim()
+      : nMatch
+        ? `${nMatch[2] || ''} ${nMatch[1] || ''}`.trim()
+        : '';
+    const telMatches = [...card.matchAll(/^TEL(?:;[^:]*)?:(.+)$/gim)];
+    if (telMatches.length > 0) {
+      const phone = telMatches[0][1].trim();
+      lines.push(name ? `${name}, ${phone}` : phone);
+    }
+  }
+  return lines.join('\n');
+};
+
+function BulkContactUploadModal({ onClose, existingCustomers, onBulkUpload }) {
+  const [rawText, setRawText] = useState('');
+  const [parsedContacts, setParsedContacts] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [step, setStep] = useState('input'); // 'input' | 'preview' | 'done'
+  const [results, setResults] = useState({ success: 0, skipped: 0, failed: 0, errors: [] });
+  const fileInputRef = useRef(null);
+
+  const handleFileImport = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      const content = String(ev.target?.result || '');
+      const isVcf = file.name.toLowerCase().endsWith('.vcf') || content.includes('BEGIN:VCARD');
+      const formatted = isVcf ? parseVcfToLines(content) : content;
+      if (!formatted.trim()) {
+        toast.error('No contacts found in file');
+        return;
+      }
+      setRawText((prev) => (prev.trim() ? `${prev.trim()}\n${formatted.trim()}` : formatted.trim()));
+      toast.success(`Loaded contacts from ${file.name}`);
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
+
+  const parseLines = () => {
+    const existingPhoneSet = new Set(
+      (existingCustomers || [])
+        .map((c) => normalizePhoneDigits(c.phone))
+        .filter((p) => p.length >= 10)
+    );
+    const seenInList = new Set();
+
+    const lines = rawText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const parsed = [];
+
+    for (const line of lines) {
+      let parts;
+      if (line.includes('\t')) {
+        parts = line.split('\t').map(stripCsvQuotes);
+      } else if (line.includes(',')) {
+        parts = line.split(',').map(stripCsvQuotes);
+      } else if (line.includes(';')) {
+        parts = line.split(';').map(stripCsvQuotes);
+      } else if (line.includes('_')) {
+        parts = line.split('_').map(stripCsvQuotes);
+      } else {
+        parts = [stripCsvQuotes(line)];
+      }
+
+      // Skip common CSV header rows
+      const firstLower = (parts[0] || '').toLowerCase();
+      const secondLower = (parts[1] || '').toLowerCase();
+      if (
+        (firstLower === 'name' || firstLower === 'customer name' || firstLower === 'customer') &&
+        (secondLower === 'phone' || secondLower === 'mobile' || secondLower === 'phone number' || secondLower === 'contact')
+      ) {
+        continue;
+      }
+
+      let rawName = '';
+      let rawPhone;
+
+      if (parts.length === 1) {
+        const spaceMatch = parts[0].match(/^([^\d+]+?)\s+([+\d][\d\s\-()]{8,})$/);
+        if (spaceMatch) {
+          rawName = spaceMatch[1];
+          rawPhone = spaceMatch[2];
+        } else {
+          rawPhone = parts[0];
+        }
+      } else {
+        const p0Digits = parts[0].replace(/\D/g, '');
+        const p1Digits = (parts[1] || '').replace(/\D/g, '');
+        // Auto-swap if phone number was placed in column 1 and name in column 2
+        if (p0Digits.length >= 10 && p1Digits.length < 7) {
+          rawPhone = parts[0];
+          rawName = parts[1];
+        } else {
+          rawName = parts[0];
+          rawPhone = parts.slice(1).find((p) => p.replace(/\D/g, '').length >= 7) || parts[1] || '';
+        }
+      }
+
+      const normalizedPhone = normalizePhoneDigits(rawPhone);
+      if (normalizedPhone.length < 10) {
+        parsed.push({
+          raw: line,
+          name: rawName || '-',
+          phone: normalizedPhone || rawPhone || '-',
+          valid: false,
+          error: 'Invalid phone (needs 10 digits)',
+          include: false
+        });
+        continue;
+      }
+
+      const inExisting = existingPhoneSet.has(normalizedPhone);
+      const inList = seenInList.has(normalizedPhone);
+      const isDuplicate = inExisting || inList;
+      seenInList.add(normalizedPhone);
+
+      parsed.push({
+        raw: line,
+        name: rawName.trim() || 'Walk-in',
+        phone: normalizedPhone,
+        valid: true,
+        isDuplicate,
+        duplicateReason: inExisting ? 'Already in CRM' : inList ? 'Duplicate in list' : '',
+        include: !isDuplicate
+      });
+    }
+
+    setParsedContacts(parsed);
+    setStep('preview');
+  };
+
+  const toggleInclude = (idx) => {
+    setParsedContacts((prev) => prev.map((c, i) => (i === idx ? { ...c, include: !c.include } : c)));
+  };
+
+  const validContacts = parsedContacts.filter((c) => c.valid);
+  const includedContacts = parsedContacts.filter((c) => c.valid && c.include);
+  const duplicateCount = parsedContacts.filter((c) => c.valid && c.isDuplicate).length;
+  const invalidCount = parsedContacts.filter((c) => !c.valid).length;
+
+  const toggleAll = (checked) => {
+    setParsedContacts((prev) => prev.map((c) => (c.valid ? { ...c, include: checked } : c)));
+  };
+
+  const handleUpload = async () => {
+    if (includedContacts.length === 0) return;
+    setLoading(true);
+    try {
+      const nowIso = new Date().toISOString();
+      const records = includedContacts.map((c) => ({
+        name: c.name || 'Walk-in',
+        phone: c.phone,
+        total_spend: 0,
+        visit_count: 0,
+        loyalty_points: 0,
+        lifetime_points: 0,
+        tier: 'Bronze',
+        last_visit_at: nowIso
+      }));
+      const res = await onBulkUpload(records);
+      setResults(res);
+      setStep('done');
+    } catch (err) {
+      toast.error(err.message || 'Bulk upload failed');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="admin-form-overlay" role="dialog" aria-modal="true" style={{ zIndex: 9999 }}>
+      <div className="admin-form-card" style={{ maxWidth: '880px', width: '95vw' }}>
+        <div className="admin-form-header">
+          <div>
+            <h2 className="text-headline-md" style={{ display: 'flex', alignItems: 'center', gap: '8px', margin: 0 }}>
+              <span className="material-symbols-outlined">upload_file</span>
+              Bulk Contact Upload
+            </h2>
+            <p style={{ color: 'var(--on-surface-variant)', fontSize: '14px', margin: '4px 0 0' }}>
+              Paste customer contacts in <strong>Name, Phone</strong> format (or import from Excel / CSV / VCF)
+            </p>
+          </div>
+          <button className="admin-close-btn" onClick={onClose} type="button">
+            <span className="material-symbols-outlined">close</span>
+          </button>
+        </div>
+
+        {step === 'input' && (
+          <div style={{ padding: '16px 24px 24px', overflowY: 'auto' }}>
+            <div style={{
+              padding: '14px 16px', marginBottom: '16px',
+              backgroundColor: 'var(--surface-container)', borderRadius: '12px',
+              border: '1px solid var(--outline-variant)'
+            }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '8px' }}>
+                <h4 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: '6px', fontSize: '14px' }}>
+                  <span className="material-symbols-outlined" style={{ fontSize: '18px', color: 'var(--primary)' }}>info</span>
+                  Format Guide
+                </h4>
+                <div>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".csv,.txt,.vcf"
+                    onChange={handleFileImport}
+                    style={{ display: 'none' }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="btn btn-outline"
+                    style={{ padding: '6px 12px', fontSize: '12px', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                  >
+                    <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>attach_file</span>
+                    Import .CSV / .VCF File
+                  </button>
+                </div>
+              </div>
+              <div style={{ fontSize: '13px', color: 'var(--on-surface-variant)', lineHeight: '1.6' }}>
+                <p style={{ margin: '0 0 8px' }}>Each line can be comma-separated or pasted directly from two columns in Excel / Google Sheets:</p>
+                <code style={{
+                  display: 'block', padding: '10px 14px',
+                  backgroundColor: 'var(--surface-container-highest)',
+                  borderRadius: '8px', fontFamily: 'monospace', fontSize: '13px',
+                  color: 'var(--primary)'
+                }}>
+                  Anagh Rajeev, 9895089090
+                </code>
+                <div style={{ marginTop: '8px', fontSize: '12px' }}>
+                  • <strong>Phone numbers</strong> are automatically cleaned (+91, spaces, and dashes stripped to 10 digits) • Existing CRM numbers are auto-detected and skipped.
+                </div>
+              </div>
+            </div>
+
+            <textarea
+              value={rawText}
+              onChange={(e) => setRawText(e.target.value)}
+              rows={12}
+              placeholder={`Paste contacts here, one per line...\n\nExample:\nAnagh, 9895089090\nAyesha Khan, +91 97452 98723\nMeera, 8086252120`}
+              style={{
+                width: '100%', padding: '14px', borderRadius: '12px',
+                border: '1px solid var(--outline)', fontFamily: 'monospace',
+                fontSize: '14px', lineHeight: '1.6', resize: 'vertical',
+                backgroundColor: 'var(--surface-container-lowest)',
+                color: 'var(--on-surface)'
+              }}
+            />
+
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '16px' }}>
+              <span style={{ fontSize: '13px', color: 'var(--on-surface-variant)' }}>
+                {rawText.split(/\r?\n/).filter((l) => l.trim()).length} line(s) detected
+              </span>
+              <div style={{ display: 'flex', gap: '12px' }}>
+                <button type="button" onClick={onClose} className="btn btn-outline">Cancel</button>
+                <button
+                  type="button"
+                  onClick={parseLines}
+                  className="btn btn-primary"
+                  disabled={!rawText.trim()}
+                >
+                  <span className="material-symbols-outlined">search</span>
+                  Parse & Preview
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {step === 'preview' && (
+          <div style={{ padding: '16px 24px 24px', overflowY: 'auto' }}>
+            <div style={{
+              display: 'flex', gap: '16px', marginBottom: '16px', padding: '12px 16px',
+              backgroundColor: 'var(--surface-container)', borderRadius: '12px', flexWrap: 'wrap', alignItems: 'center'
+            }}>
+              <span style={{ fontSize: '14px' }}>
+                <strong style={{ color: 'var(--primary)' }}>{validContacts.length}</strong> valid
+              </span>
+              <span style={{ fontSize: '14px' }}>
+                <strong style={{ color: 'var(--error)' }}>{invalidCount}</strong> invalid
+              </span>
+              <span style={{ fontSize: '14px' }}>
+                <strong style={{ color: '#e67e22' }}>{duplicateCount}</strong> duplicates
+              </span>
+              <span style={{ fontSize: '14px' }}>
+                <strong style={{ color: 'var(--whatsapp, #25D366)' }}>{includedContacts.length}</strong> will be uploaded
+              </span>
+              <div style={{ marginLeft: 'auto' }}>
+                <label style={{ fontSize: '13px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <input
+                    type="checkbox"
+                    checked={validContacts.length > 0 && includedContacts.length === validContacts.length}
+                    onChange={(e) => toggleAll(e.target.checked)}
+                  />
+                  Select All
+                </label>
+              </div>
+            </div>
+
+            <div style={{ maxHeight: '45vh', overflowY: 'auto', borderRadius: '8px', border: '1px solid var(--outline-variant)' }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
+                <thead style={{ position: 'sticky', top: 0, backgroundColor: 'var(--surface-container)', zIndex: 1 }}>
+                  <tr>
+                    <th style={{ padding: '10px 8px', textAlign: 'center', width: '40px' }}>✓</th>
+                    <th style={{ padding: '10px 12px', textAlign: 'left' }}>Name</th>
+                    <th style={{ padding: '10px 12px', textAlign: 'left' }}>Phone (10-digit)</th>
+                    <th style={{ padding: '10px 12px', textAlign: 'left' }}>Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {parsedContacts.length === 0 ? (
+                    <tr>
+                      <td colSpan="4" style={{ padding: '24px', textAlign: 'center', color: 'var(--on-surface-variant)' }}>
+                        No contacts parsed. Go back and paste Name, Phone lines.
+                      </td>
+                    </tr>
+                  ) : (
+                    parsedContacts.map((c, idx) => (
+                      <tr
+                        key={idx}
+                        style={{
+                          borderBottom: '1px solid var(--outline-variant)',
+                          backgroundColor: !c.valid
+                            ? 'rgba(255,0,0,0.05)'
+                            : c.isDuplicate
+                              ? 'rgba(255,165,0,0.05)'
+                              : (idx % 2 === 0 ? 'transparent' : 'var(--surface-container-low)'),
+                          opacity: c.valid && !c.include ? 0.5 : 1
+                        }}
+                      >
+                        <td style={{ padding: '8px', textAlign: 'center' }}>
+                          {c.valid && (
+                            <input type="checkbox" checked={c.include} onChange={() => toggleInclude(idx)} />
+                          )}
+                        </td>
+                        <td style={{ padding: '8px 12px', fontWeight: '500' }}>
+                          {c.valid ? c.name : <span style={{ color: 'var(--error)' }}>{c.raw}</span>}
+                        </td>
+                        <td style={{ padding: '8px 12px', fontFamily: 'monospace' }}>{c.phone}</td>
+                        <td style={{ padding: '8px 12px' }}>
+                          {!c.valid ? (
+                            <span style={{ color: 'var(--error)', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                              <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>error</span>
+                              {c.error}
+                            </span>
+                          ) : c.isDuplicate ? (
+                            <span style={{ color: '#e67e22', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                              <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>warning</span>
+                              {c.duplicateReason}
+                            </span>
+                          ) : (
+                            <span style={{ color: 'var(--whatsapp, #25D366)', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                              <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>check_circle</span>
+                              Ready
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '16px' }}>
+              <button type="button" onClick={() => setStep('input')} className="btn btn-outline">
+                <span className="material-symbols-outlined">arrow_back</span>
+                Back to Edit
+              </button>
+              <button
+                type="button"
+                onClick={handleUpload}
+                className="btn btn-primary"
+                disabled={loading || includedContacts.length === 0}
+                style={{ minWidth: '180px' }}
+              >
+                {loading ? (
+                  <><span className="login-spinner" /> Uploading...</>
+                ) : (
+                  <><span className="material-symbols-outlined">cloud_upload</span> Upload {includedContacts.length} Contact{includedContacts.length !== 1 ? 's' : ''}</>
+                )}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {step === 'done' && (
+          <div style={{ padding: '24px', textAlign: 'center' }}>
+            <span
+              className="material-symbols-outlined"
+              style={{
+                fontSize: '64px',
+                color: results.failed === 0 ? 'var(--whatsapp, #25D366)' : 'var(--error)',
+                marginBottom: '16px',
+                display: 'block'
+              }}
+            >
+              {results.failed === 0 ? 'task_alt' : 'error_outline'}
+            </span>
+            <h3 style={{ marginBottom: '24px' }}>Upload Complete</h3>
+
+            <div style={{ display: 'flex', gap: '20px', justifyContent: 'center', marginBottom: '24px', flexWrap: 'wrap' }}>
+              <div style={{ padding: '16px 24px', backgroundColor: 'var(--surface-container)', borderRadius: '12px' }}>
+                <div style={{ fontSize: '28px', fontWeight: '700', color: 'var(--whatsapp, #25D366)' }}>{results.success}</div>
+                <div style={{ fontSize: '13px', color: 'var(--on-surface-variant)' }}>Uploaded</div>
+              </div>
+              {results.skipped > 0 && (
+                <div style={{ padding: '16px 24px', backgroundColor: 'var(--surface-container)', borderRadius: '12px' }}>
+                  <div style={{ fontSize: '28px', fontWeight: '700', color: '#e67e22' }}>{results.skipped}</div>
+                  <div style={{ fontSize: '13px', color: 'var(--on-surface-variant)' }}>Skipped (Existing)</div>
+                </div>
+              )}
+              {results.failed > 0 && (
+                <div style={{ padding: '16px 24px', backgroundColor: 'var(--surface-container)', borderRadius: '12px' }}>
+                  <div style={{ fontSize: '28px', fontWeight: '700', color: 'var(--error)' }}>{results.failed}</div>
+                  <div style={{ fontSize: '13px', color: 'var(--on-surface-variant)' }}>Failed</div>
+                </div>
+              )}
+            </div>
+
+            {results.errors.length > 0 && (
+              <div style={{ textAlign: 'left', padding: '12px', backgroundColor: 'rgba(255,0,0,0.05)', borderRadius: '8px', marginBottom: '16px', fontSize: '13px', color: 'var(--error)' }}>
+                {results.errors.map((e, i) => <p key={i} style={{ margin: '4px 0' }}>• {e}</p>)}
+              </div>
+            )}
+
+            <button type="button" onClick={onClose} className="btn btn-primary">
+              <span className="material-symbols-outlined">check</span>
+              Done
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
 
 export default function PosCrmPage({ onLogout }) {
   const { 
     customers, 
     fetchCustomers, 
     addCustomer, 
+    bulkAddCustomers,
     updateCustomer, 
     deleteCustomer, 
     loyaltySettings, 
@@ -25,6 +478,7 @@ export default function PosCrmPage({ onLogout }) {
 
   // Modals
   const [showAddModal, setShowAddModal] = useState(false);
+  const [showBulkUploadModal, setShowBulkUploadModal] = useState(false);
   const [showEditModal, setShowEditModal] = useState(false);
   const [showLoyaltySettingsModal, setShowLoyaltySettingsModal] = useState(false);
   const [showAdjustPointsModal, setShowAdjustPointsModal] = useState(false);
@@ -238,7 +692,7 @@ export default function PosCrmPage({ onLogout }) {
             </p>
           </div>
 
-          <div style={{ display: 'flex', gap: '10px' }}>
+          <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
             <button
               onClick={() => setShowLoyaltySettingsModal(true)}
               style={{
@@ -250,6 +704,19 @@ export default function PosCrmPage({ onLogout }) {
             >
               <span className="material-symbols-outlined" style={{ fontSize: '18px', color: 'var(--primary)' }}>tune</span>
               Loyalty Settings
+            </button>
+            <button
+              onClick={() => setShowBulkUploadModal(true)}
+              id="crm-bulk-upload-btn"
+              style={{
+                display: 'flex', alignItems: 'center', gap: '6px',
+                padding: '10px 16px', borderRadius: '8px', border: '1px solid var(--outline)',
+                backgroundColor: 'var(--surface)', color: 'var(--on-surface)',
+                fontWeight: '600', fontSize: '13px', cursor: 'pointer'
+              }}
+            >
+              <span className="material-symbols-outlined" style={{ fontSize: '18px', color: 'var(--primary)' }}>upload_file</span>
+              Bulk Upload
             </button>
             <button
               onClick={() => {
@@ -870,6 +1337,15 @@ export default function PosCrmPage({ onLogout }) {
             </form>
           </div>
         </div>
+      )}
+
+      {/* Modal: Bulk Contact Upload */}
+      {showBulkUploadModal && (
+        <BulkContactUploadModal
+          existingCustomers={customers}
+          onBulkUpload={bulkAddCustomers}
+          onClose={() => setShowBulkUploadModal(false)}
+        />
       )}
 
     </PosLayout>

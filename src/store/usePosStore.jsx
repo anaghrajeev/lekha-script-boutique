@@ -177,6 +177,61 @@ export function PosStoreProvider({ children }) {
     }
   }, []);
 
+  const bulkAddCustomers = useCallback(async (records, batchSize = 50) => {
+    let success = 0;
+    let skipped = 0;
+    let failed = 0;
+    const errors = [];
+    const createdRows = [];
+
+    for (let i = 0; i < records.length; i += batchSize) {
+      const chunk = records.slice(i, i + batchSize);
+      try {
+        const { data, error } = await supabase.from('customers').insert(chunk).select();
+        if (error) throw error;
+        const inserted = data || [];
+        success += inserted.length;
+        createdRows.push(...inserted);
+      } catch (err) {
+        // Fallback row-by-row if a chunk hits a duplicate phone constraint so one conflict doesn't fail the whole batch
+        for (const rec of chunk) {
+          try {
+            const { data: singleData, error: singleErr } = await supabase
+              .from('customers')
+              .insert([rec])
+              .select()
+              .single();
+            if (singleErr) {
+              if (singleErr.code === '23505') {
+                skipped += 1;
+              } else {
+                failed += 1;
+                errors.push(`${rec.name} (${rec.phone}): ${singleErr.message}`);
+              }
+            } else if (singleData) {
+              success += 1;
+              createdRows.push(singleData);
+            }
+          } catch (rowErr) {
+            failed += 1;
+            errors.push(`${rec.name} (${rec.phone}): ${rowErr.message}`);
+          }
+        }
+      }
+    }
+
+    if (createdRows.length > 0) {
+      setCustomers(prev => {
+        const existingIds = new Set(prev.map(c => c.id));
+        const newOnly = createdRows.filter(c => !existingIds.has(c.id));
+        return [...newOnly, ...prev];
+      });
+      broadcastStockChange('CUSTOMER_UPDATED', { count: createdRows.length });
+    }
+
+    return { success, skipped, failed, errors };
+  }, []);
+
   const updateCustomer = useCallback(async (id, updates) => {
     try {
       const { data, error } = await supabase.from('customers').update(updates).eq('id', id).select().single();
@@ -1000,6 +1055,7 @@ export function PosStoreProvider({ children }) {
     customers,
     fetchCustomers,
     addCustomer,
+    bulkAddCustomers,
     updateCustomer,
     deleteCustomer,
     loyaltySettings,
