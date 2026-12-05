@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import PosLayout from './PosLayout';
 import { usePosStore } from '../../store/usePosStore';
 import { useStore } from '../../store/useStore';
@@ -52,36 +52,74 @@ function formatReceiptSize(rawSize) {
   );
 }
 
+const BILLS_PAGE_SIZE = 50;
+
 const PosReturnsPage = ({ onLogout }) => {
-  const { bills, fetchBills, fetchPosData, deleteBill, settings, processItemReturnLoyalty } = usePosStore();
+  const { bills, queryBills, fetchPosData, deleteBill, settings, processItemReturnLoyalty } = usePosStore();
   const { fetchData: fetchGlobalData } = useStore();
   const [loading, setLoading] = useState(false);
+  const [listLoading, setListLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [selectedBill, setSelectedBill] = useState(null);
   const [returnItems, setReturnItems] = useState({});
   const [searchQuery, setSearchQuery] = useState('');
   const [searchDate, setSearchDate] = useState(() => getTodayDateString());
+  const [page, setPage] = useState(0);
+  const [totalCount, setTotalCount] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
 
-  const filteredBills = bills.filter(bill => {
-    const q = searchQuery.trim().toLowerCase();
-    const matchQuery = q 
-      ? bill.bill_no.toLowerCase().includes(q) ||
-        (bill.customer_name && bill.customer_name.toLowerCase().includes(q))
-      : true;
+  const requestSeqRef = useRef(0);
+  const prevSearchRef = useRef('');
 
-    let matchDate = true;
-    if (searchDate) {
-      const billD = new Date(bill.bill_date || bill.created_at);
-      const billDateStr = `${billD.getFullYear()}-${String(billD.getMonth() + 1).padStart(2, '0')}-${String(billD.getDate()).padStart(2, '0')}`;
-      matchDate = billDateStr === searchDate;
+  const loadBills = useCallback(async ({ search = '', date = '', targetPage = 0, append = false } = {}) => {
+    const reqId = ++requestSeqRef.current;
+    if (append) {
+      setLoadingMore(true);
+    } else {
+      setListLoading(true);
     }
+    try {
+      const res = await queryBills({
+        search,
+        date,
+        page: targetPage,
+        pageSize: BILLS_PAGE_SIZE,
+        append
+      });
+      if (reqId !== requestSeqRef.current) return;
+      setPage(targetPage);
+      setTotalCount(res.count || 0);
+      setHasMore(Boolean(res.hasMore));
+    } catch (err) {
+      if (reqId === requestSeqRef.current) {
+        toast.error('Failed to load bills: ' + (err.message || 'Unknown error'));
+      }
+    } finally {
+      if (reqId === requestSeqRef.current) {
+        setListLoading(false);
+        setLoadingMore(false);
+      }
+    }
+  }, [queryBills]);
 
-    return matchQuery && matchDate;
-  });
-
+  // Trigger server-side fetch on mount and whenever searchQuery (debounced) or searchDate changes
   useEffect(() => {
-    fetchBills();
-  }, [fetchBills]);
+    const searchChanged = prevSearchRef.current !== searchQuery;
+    prevSearchRef.current = searchQuery;
+    const delayMs = searchChanged ? 300 : 0;
+
+    const timer = setTimeout(() => {
+      loadBills({
+        search: searchQuery,
+        date: searchDate,
+        targetPage: 0,
+        append: false
+      });
+    }, delayMs);
+
+    return () => clearTimeout(timer);
+  }, [searchQuery, searchDate, loadBills]);
 
   const handleReturnChange = (itemId, maxQty, value) => {
     const qty = parseInt(value) || 0;
@@ -122,7 +160,7 @@ const PosReturnsPage = ({ onLogout }) => {
       toast.success('Return processed successfully!');
       setSelectedBill(null);
       setReturnItems({});
-      await fetchBills();
+      await loadBills({ search: searchQuery, date: searchDate, targetPage: 0, append: false });
       await fetchPosData(); // Refresh POS inventory
       await fetchGlobalData(); // Refresh global Admin inventory
       broadcastStockChange('RETURN_PROCESSED', { billId: selectedBill.id });
@@ -147,7 +185,7 @@ const PosReturnsPage = ({ onLogout }) => {
       setSelectedBill(null);
       setReturnItems({});
       setShowDeleteConfirm(false);
-      await fetchBills();
+      await loadBills({ search: searchQuery, date: searchDate, targetPage: 0, append: false });
       await fetchPosData(); // Refresh POS inventory
       await fetchGlobalData(); // Refresh global Admin inventory
     } catch (err) {
@@ -167,22 +205,53 @@ const PosReturnsPage = ({ onLogout }) => {
             <h1 className="font-serif text-headline-lg">Sales & Returns</h1>
             <p className="text-body-md" style={{ color: 'var(--on-surface-variant)', marginBottom: '16px' }}>Select a bill to process returns</p>
             
-            <div style={{ display: 'flex', gap: '8px', marginBottom: '16px', alignItems: 'center' }}>
-              <input 
-                type="text" 
-                placeholder="Search invoice or customer..." 
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                style={{ flex: 1, padding: '10px', borderRadius: '8px', border: '1px solid var(--outline-variant)' }}
-              />
+            <div style={{ display: 'flex', gap: '8px', marginBottom: '10px', alignItems: 'center' }}>
+              <div style={{ position: 'relative', flex: 1 }}>
+                <input 
+                  type="text" 
+                  placeholder="Search invoice, customer, or phone..." 
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  style={{ width: '100%', padding: '10px 32px 10px 10px', borderRadius: '8px', border: '1px solid var(--outline-variant)' }}
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    title="Clear search"
+                    style={{
+                      position: 'absolute',
+                      right: '8px',
+                      top: '50%',
+                      transform: 'translateY(-50%)',
+                      background: 'none',
+                      border: 'none',
+                      cursor: 'pointer',
+                      color: 'var(--on-surface-variant)',
+                      padding: '2px',
+                      display: 'flex',
+                      alignItems: 'center'
+                    }}
+                  >
+                    <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>close</span>
+                  </button>
+                )}
+              </div>
               <input 
                 type="date" 
                 value={searchDate}
                 onChange={(e) => setSearchDate(e.target.value)}
-                style={{ padding: '10px', borderRadius: '8px', border: '1px solid var(--outline-variant)', fontWeight: '500' }}
-                title="Filter by Bill Date"
+                disabled={Boolean(searchQuery.trim())}
+                style={{
+                  padding: '10px',
+                  borderRadius: '8px',
+                  border: '1px solid var(--outline-variant)',
+                  fontWeight: '500',
+                  opacity: searchQuery.trim() ? 0.5 : 1
+                }}
+                title={searchQuery.trim() ? 'Clear search to filter by date' : 'Filter by Bill Date'}
               />
-              {searchDate !== getTodayDateString() && (
+              {searchDate !== getTodayDateString() && !searchQuery.trim() && (
                 <button
                   type="button"
                   onClick={() => setSearchDate(getTodayDateString())}
@@ -224,18 +293,51 @@ const PosReturnsPage = ({ onLogout }) => {
                 </button>
               )}
             </div>
+
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12px', color: 'var(--on-surface-variant)', padding: '0 2px' }}>
+              <span>
+                {listLoading
+                  ? 'Searching database...'
+                  : searchQuery.trim()
+                    ? `Found ${totalCount} matching bill${totalCount === 1 ? '' : 's'} across all dates`
+                    : `Showing ${bills.length} of ${totalCount} bill${totalCount === 1 ? '' : 's'}${searchDate === getTodayDateString() ? ' (Today)' : searchDate ? ` (${searchDate})` : ' (All History)'}`}
+              </span>
+            </div>
           </div>
           
           <div style={{ backgroundColor: 'var(--surface)', borderRadius: '12px', border: '1px solid var(--outline-variant)', overflowY: 'auto', flex: 1 }}>
-            {filteredBills.length === 0 ? (
+            {listLoading && bills.length === 0 ? (
+              <div style={{ padding: '32px 24px', textAlign: 'center', color: 'var(--on-surface-variant)' }}>
+                Loading bills...
+              </div>
+            ) : bills.length === 0 ? (
               <div style={{ padding: '32px 24px', textAlign: 'center', color: 'var(--on-surface-variant)' }}>
                 <span className="material-symbols-outlined" style={{ fontSize: '40px', color: 'var(--outline)', marginBottom: '8px', display: 'block' }}>
                   receipt_long
                 </span>
                 <p style={{ margin: 0, fontWeight: '500' }}>
-                  No bills found {searchDate === getTodayDateString() ? 'for today' : searchDate ? `for ${searchDate}` : ''}.
+                  {searchQuery.trim()
+                    ? `No bills found matching "${searchQuery.trim()}".`
+                    : `No bills found ${searchDate === getTodayDateString() ? 'for today' : searchDate ? `for ${searchDate}` : ''}.`}
                 </p>
-                {searchDate && (
+                {searchQuery.trim() ? (
+                  <button
+                    onClick={() => setSearchQuery('')}
+                    style={{
+                      marginTop: '12px',
+                      padding: '6px 14px',
+                      backgroundColor: 'transparent',
+                      border: '1px solid var(--primary)',
+                      color: 'var(--primary)',
+                      borderRadius: '6px',
+                      fontSize: '12px',
+                      fontWeight: '600',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    Clear Search
+                  </button>
+                ) : searchDate ? (
                   <button
                     onClick={() => setSearchDate('')}
                     style={{
@@ -252,35 +354,68 @@ const PosReturnsPage = ({ onLogout }) => {
                   >
                     View All Historical Bills
                   </button>
+                ) : null}
+              </div>
+            ) : (
+              <>
+                {bills.map(bill => (
+                  <div 
+                    key={bill.id}
+                    onClick={() => { setSelectedBill(bill); setReturnItems({}); }}
+                    style={{ 
+                      padding: '16px', borderBottom: '1px solid var(--outline-variant)', cursor: 'pointer',
+                      backgroundColor: selectedBill?.id === bill.id ? 'var(--primary-container)' : 'transparent'
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '8px' }}>
+                      <span style={{ fontWeight: '600' }}>{bill.bill_no}</span>
+                      <span style={{ 
+                        fontSize: '12px', padding: '2px 8px', borderRadius: '12px',
+                        backgroundColor: bill.status === 'active' ? 'var(--whatsapp)' : 'var(--error)', color: 'white'
+                      }}>
+                        {bill.status}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: '14px', color: 'var(--on-surface-variant)' }}>
+                      {new Date(bill.bill_date || bill.created_at).toLocaleString()}
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '8px' }}>
+                      <span>
+                        {bill.customer_name || 'Walk-in Customer'}
+                        {bill.customer_phone ? ` (${bill.customer_phone})` : ''}
+                      </span>
+                      <span style={{ fontWeight: '600' }}>₹{bill.total}</span>
+                    </div>
+                  </div>
+                ))}
+
+                {hasMore && (
+                  <div style={{ padding: '12px 16px', textAlign: 'center', borderTop: '1px solid var(--outline-variant)' }}>
+                    <button
+                      type="button"
+                      disabled={loadingMore}
+                      onClick={() => loadBills({ search: searchQuery, date: searchDate, targetPage: page + 1, append: true })}
+                      style={{
+                        width: '100%',
+                        padding: '10px 14px',
+                        borderRadius: '8px',
+                        border: '1px solid var(--primary)',
+                        backgroundColor: 'transparent',
+                        color: 'var(--primary)',
+                        fontWeight: '600',
+                        fontSize: '13px',
+                        cursor: loadingMore ? 'not-allowed' : 'pointer',
+                        opacity: loadingMore ? 0.6 : 1
+                      }}
+                    >
+                      {loadingMore
+                        ? 'Loading older bills...'
+                        : `Load More Older Bills (${Math.max(0, totalCount - bills.length)} remaining)`}
+                    </button>
+                  </div>
                 )}
-              </div>
-            ) : filteredBills.map(bill => (
-              <div 
-                key={bill.id}
-                onClick={() => { setSelectedBill(bill); setReturnItems({}); }}
-                style={{ 
-                  padding: '16px', borderBottom: '1px solid var(--outline-variant)', cursor: 'pointer',
-                  backgroundColor: selectedBill?.id === bill.id ? 'var(--primary-container)' : 'transparent'
-                }}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '8px' }}>
-                  <span style={{ fontWeight: '600' }}>{bill.bill_no}</span>
-                  <span style={{ 
-                    fontSize: '12px', padding: '2px 8px', borderRadius: '12px',
-                    backgroundColor: bill.status === 'active' ? 'var(--whatsapp)' : 'var(--error)', color: 'white'
-                  }}>
-                    {bill.status}
-                  </span>
-                </div>
-                <div style={{ fontSize: '14px', color: 'var(--on-surface-variant)' }}>
-                  {new Date(bill.bill_date).toLocaleString()}
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '8px' }}>
-                  <span>{bill.customer_name || 'Walk-in Customer'}</span>
-                  <span style={{ fontWeight: '600' }}>₹{bill.total}</span>
-                </div>
-              </div>
-            ))}
+              </>
+            )}
           </div>
         </div>
 

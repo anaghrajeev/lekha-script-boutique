@@ -467,6 +467,59 @@ export function PosStoreProvider({ children }) {
     }
   }, []);
 
+  const queryBills = useCallback(async ({ search = '', date = '', page = 0, pageSize = 50, append = false } = {}) => {
+    try {
+      const from = page * pageSize;
+      const to = from + pageSize - 1;
+
+      let q = supabase
+        .from('bills')
+        .select('*, items:bill_items(*, product:products(name, model, category, size))', { count: 'exact' })
+        .order('bill_date', { ascending: false })
+        .order('created_at', { ascending: false });
+
+      const trimmedSearch = String(search || '').trim();
+      if (trimmedSearch) {
+        const safe = trimmedSearch.replace(/[,()*%]/g, ' ').trim();
+        if (safe) {
+          q = q.or(`bill_no.ilike.%${safe}%,customer_name.ilike.%${safe}%,customer_phone.ilike.%${safe}%`);
+        }
+      } else if (date) {
+        const parts = String(date).split('-').map(Number);
+        if (parts.length === 3 && parts[0] && parts[1] && parts[2]) {
+          const [y, m, d] = parts;
+          const startOfDay = new Date(y, m - 1, d, 0, 0, 0, 0).toISOString();
+          const endOfDay = new Date(y, m - 1, d, 23, 59, 59, 999).toISOString();
+          q = q.gte('bill_date', startOfDay).lte('bill_date', endOfDay);
+        }
+      }
+
+      const { data, count, error } = await q.range(from, to);
+      if (error) throw error;
+
+      const rows = data || [];
+      if (append) {
+        setBills(prev => {
+          const seen = new Set(prev.map(b => b.id));
+          const fresh = rows.filter(b => !seen.has(b.id));
+          return [...prev, ...fresh];
+        });
+      } else {
+        setBills(rows);
+      }
+
+      const totalCount = typeof count === 'number' ? count : rows.length;
+      return {
+        data: rows,
+        count: totalCount,
+        hasMore: (from + rows.length) < totalCount
+      };
+    } catch (err) {
+      console.error('Query bills error:', err);
+      throw err;
+    }
+  }, []);
+
   // POS Cart Actions
   const addToPosCart = useCallback((product, batchId, price, qty = 1) => {
     setPosCart((prev) => {
@@ -1030,6 +1083,7 @@ export function PosStoreProvider({ children }) {
     updateSettings,
     fetchPosData,
     fetchBills,
+    queryBills,
     posCart,
     addToPosCart,
     updatePosCartQty,
